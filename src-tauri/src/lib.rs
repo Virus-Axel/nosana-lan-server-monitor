@@ -69,11 +69,29 @@ struct ProfileHost {
     host_key_fingerprint: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CustomCommand {
+    id: String,
+    name: String,
+    command: String,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Profile {
     networks: Vec<ProfileNetwork>,
     hosts: Vec<ProfileHost>,
+    #[serde(default)]
+    custom_commands: Vec<CustomCommand>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CommandResult {
+    stdout: String,
+    stderr: String,
+    exit_code: i32,
 }
 
 // -----------------------------------------------------------------------------
@@ -1023,6 +1041,122 @@ async fn run_ls(app: AppHandle, ip: String) -> Result<VcsaScreen, String> {
 }
 
 // -----------------------------------------------------------------------------
+// Execute a saved custom command over the verified SSH connection
+// -----------------------------------------------------------------------------
+
+fn run_custom_command_blocking(
+    app: &AppHandle,
+    ip: &str,
+    command: &str,
+    sudo_password: Option<String>,
+) -> Result<CommandResult, String> {
+    if command.trim().is_empty() {
+        return Err("Command cannot be empty".into());
+    }
+
+    // Support commands that explicitly begin with `sudo`. The password is
+    // supplied through SSH channel stdin and is never written to the profile.
+    let trimmed_command = command.trim_start();
+    let (remote_command, needs_sudo) = if let Some(rest) = trimmed_command.strip_prefix("sudo ") {
+        (format!("sudo -S -p '' -- {rest}"), true)
+    } else {
+        (command.to_string(), false)
+    };
+
+    let sudo_password = Zeroizing::new(sudo_password.unwrap_or_default());
+    if needs_sudo && sudo_password.is_empty() {
+        return Err("This command uses sudo, but no sudo password was provided.".into());
+    }
+
+    let path = profile_path(app)?;
+    if !path.exists() {
+        return Err("No saved profile was found".into());
+    }
+
+    let profile = read_profile(&path)?;
+    let host = profile
+        .hosts
+        .iter()
+        .find(|host| host.ip == ip)
+        .ok_or_else(|| format!("Server {ip} was not found in the profile"))?;
+
+    if !host.selected {
+        return Err(format!("Server {ip} is not selected"));
+    }
+
+    let username = host
+        .username
+        .as_deref()
+        .filter(|username| !username.trim().is_empty())
+        .ok_or_else(|| format!("No SSH username configured for {ip}"))?;
+    let expected_fingerprint = host
+        .host_key_fingerprint
+        .as_deref()
+        .ok_or_else(|| format!("No SSH host fingerprint saved for {ip}"))?;
+
+    let (session, actual_fingerprint) = connect_ssh(ip)?;
+    if actual_fingerprint != expected_fingerprint {
+        return Err(format!(
+            "SSH host key mismatch for {ip}. The server identity has changed."
+        ));
+    }
+    authenticate_with_key(&session, username, app)?;
+
+    let mut channel = session
+        .channel_session()
+        .map_err(|e| format!("Could not open SSH channel: {e}"))?;
+    channel
+        .exec(&remote_command)
+        .map_err(|e| format!("Could not execute command on {ip}: {e}"))?;
+
+    if needs_sudo {
+        channel
+            .write_all(sudo_password.as_bytes())
+            .and_then(|_| channel.write_all(b"\n"))
+            .and_then(|_| channel.flush())
+            .map_err(|e| format!("Could not send sudo password to {ip}: {e}"))?;
+    }
+
+    let mut stdout = String::new();
+    channel
+        .read_to_string(&mut stdout)
+        .map_err(|e| format!("Could not read command output: {e}"))?;
+
+    let mut stderr = String::new();
+    channel
+        .stderr()
+        .read_to_string(&mut stderr)
+        .map_err(|e| format!("Could not read command error output: {e}"))?;
+
+    channel
+        .wait_close()
+        .map_err(|e| format!("Could not close SSH command channel: {e}"))?;
+    let exit_code = channel
+        .exit_status()
+        .map_err(|e| format!("Could not read command exit status: {e}"))?;
+
+    Ok(CommandResult {
+        stdout,
+        stderr,
+        exit_code,
+    })
+}
+
+#[tauri::command]
+async fn run_custom_command(
+    app: AppHandle,
+    ip: String,
+    command: String,
+    sudo_password: Option<String>,
+) -> Result<CommandResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_custom_command_blocking(&app, &ip, &command, sudo_password)
+    })
+    .await
+    .map_err(|e| format!("Custom command task failed: {e}"))?
+}
+
+// -----------------------------------------------------------------------------
 // Profile persistence
 // -----------------------------------------------------------------------------
 
@@ -1076,6 +1210,7 @@ fn save_profile(app: AppHandle, mut profile: Profile) -> Result<String, String> 
 
     if path.exists() {
         let old_profile = read_profile(&path)?;
+        profile.custom_commands = old_profile.custom_commands.clone();
 
         for host in &mut profile.hosts {
             if let Some(old_host) = old_profile
@@ -1097,6 +1232,21 @@ fn save_profile(app: AppHandle, mut profile: Profile) -> Result<String, String> 
     write_profile(&path, &profile)?;
 
     Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn save_custom_commands(
+    app: AppHandle,
+    custom_commands: Vec<CustomCommand>,
+) -> Result<(), String> {
+    let path = profile_path(&app)?;
+    if !path.exists() {
+        return Err("No saved profile was found".into());
+    }
+
+    let mut profile = read_profile(&path)?;
+    profile.custom_commands = custom_commands;
+    write_profile(&path, &profile)
 }
 
 #[tauri::command]
@@ -1130,7 +1280,9 @@ pub fn run() {
             load_profile,
             get_ssh_host_fingerprint,
             authenticate_ssh,
-            run_ls
+            run_ls,
+            save_custom_commands,
+            run_custom_command
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
