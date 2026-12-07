@@ -349,12 +349,6 @@ function TerminalPanel({
 
             <div className="flex shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-900 px-4 py-3">
                 <div className="flex min-w-0 items-center gap-3">
-                    <div className="flex shrink-0 items-center gap-1.5">
-                        <span className="h-2.5 w-2.5 rounded-full bg-red-500" />
-                        <span className="h-2.5 w-2.5 rounded-full bg-yellow-500" />
-                        <span className="h-2.5 w-2.5 rounded-full bg-emerald-500" />
-                    </div>
-
                     <div className="min-w-0">
                         <div className="truncate text-sm font-medium text-zinc-200">
                             {host.hostname}
