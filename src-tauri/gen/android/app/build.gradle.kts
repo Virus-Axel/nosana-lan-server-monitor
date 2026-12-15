@@ -14,6 +14,16 @@ val tauriProperties = Properties().apply {
     }
 }
 
+val keystorePropertiesFile = rootProject.file("keystore.properties")
+
+val keystoreProperties = Properties().apply {
+    if (keystorePropertiesFile.exists()) {
+        keystorePropertiesFile.inputStream().use { load(it) }
+    }
+}
+
+val hasReleaseSigning = keystorePropertiesFile.exists()
+
 android {
     compileSdk = 37
     namespace = "com.nlsm.dev"
@@ -25,6 +35,22 @@ android {
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
     }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("password")
+                storePassword = keystoreProperties.getProperty("password")
+
+                val storePath = keystoreProperties.getProperty("storeFile")
+                    ?: throw GradleException("Missing storeFile in keystore.properties")
+
+                storeFile = file(storePath)
+            }
+        }
+    }
+    
     buildTypes {
         getByName("debug") {
             manifestPlaceholders["usesCleartextTraffic"] = "true"
@@ -42,6 +68,11 @@ android {
             optimization {
                enable = true
             }
+
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+            
             proguardFiles(
                 *fileTree(".") {
                   include("**/*.pro")
