@@ -745,7 +745,7 @@ const Dashboard: React.FC = () => {
     }
 
     async function executeCustomCommand(host: ProfileHost, command: CustomCommand) {
-        const needsSudo = /^\s*sudo(?:\s|$)/.test(command.command);
+        const needsSudo = /\bsudo\b/.test(command.command);
         if (needsSudo) {
             setCommandTarget(host);
             setCommandResultTitle(command.name);
