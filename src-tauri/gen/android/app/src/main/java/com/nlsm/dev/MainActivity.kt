@@ -1,4 +1,4 @@
-package com.nslm.dev
+package com.nlsm.dev
 
 import android.os.Bundle
 import androidx.activity.enableEdgeToEdge
