@@ -1,5 +1,6 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState } from "react";
 
 // -----------------------------------------------------------------------------
@@ -23,18 +24,33 @@ type CustomCommand = {
 };
 
 const DEFAULT_COMMANDS: CustomCommand[] = [
-    {
-        id: "builtin-reboot",
-        name: "Reboot",
-        command: "sudo reboot",
-        builtIn: true,
-    },
+  {
+      id: "builtin-reboot",
+      name: "Reboot",
+      command: "sudo reboot",
+      builtIn: true,
+  },
+  {
+      id: "builtin-nvidia-smi",
+      name: "nvidia-smi",
+      command: "nvidia-smi",
+      builtIn: true,
+  },
 ];
 
-type CommandResult = {
-    stdout: string;
-    stderr: string;
-    exitCode: number;
+type CommandOutputEvent = {
+    session_id: string;
+    output: string;
+};
+
+type CommandFinishedEvent = {
+    session_id: string;
+    exit_code: number;
+};
+
+type CommandErrorEvent = {
+    session_id: string;
+    error: string;
 };
 
 type Profile = {
@@ -494,14 +510,16 @@ const Dashboard: React.FC = () => {
     const [commandError, setCommandError] = useState<string | null>(null);
     const [commandBusy, setCommandBusy] = useState(false);
     const [commandTarget, setCommandTarget] = useState<ProfileHost | null>(null);
-    const [commandResult, setCommandResult] = useState<CommandResult | null>(null);
+    const [commandOutput, setCommandOutput] = useState("");
+    const [commandExitCode, setCommandExitCode] = useState<number | null>(null);
     const [commandResultTitle, setCommandResultTitle] = useState("");
-    const [sudoPromptOpen, setSudoPromptOpen] = useState(false);
-    const [sudoPasswordInput, setSudoPasswordInput] = useState("");
-    const [pendingSudoCommand, setPendingSudoCommand] = useState<{
-        host: ProfileHost;
-        command: CustomCommand;
-    } | null>(null);
+    const [commandInput, setCommandInput] = useState("");
+    const [commandInputIsPassword, setCommandInputIsPassword] = useState(false);
+    const [commandSessionId, setCommandSessionId] = useState<string | null>(null);
+    const commandSessionIdRef = useRef<string | null>(null);
+    const commandUnlistenRef = useRef<UnlistenFn[]>([]);
+    const commandOutputRef = useRef<HTMLDivElement>(null);
+    const commandInputRef = useRef<HTMLInputElement>(null);
 
     const [setupOpen, setSetupOpen] = useState(false);
     const [setupQueue, setSetupQueue] = useState<ProfileHost[]>([]);
@@ -720,56 +738,164 @@ const Dashboard: React.FC = () => {
         await persistCustomCommands(customCommands.filter((item) => item.id !== id));
     }
 
-    async function runCustomCommand(
-        host: ProfileHost,
-        command: CustomCommand,
-        sudoPassword: string | null,
-    ) {
-        setCommandTarget(host);
-        setCommandResultTitle(command.name);
-        setCommandResult(null);
-        setCommandError(null);
-        setCommandBusy(true);
-        try {
-            const result = await invoke<CommandResult>("run_custom_command", {
-                ip: host.ip,
-                command: command.command,
-                sudoPassword,
-            });
-            setCommandResult(result);
-        } catch (err) {
-            setCommandResult({ stdout: "", stderr: String(err), exitCode: -1 });
-        } finally {
-            setCommandBusy(false);
+    async function clearCommandListeners() {
+        for (const unlisten of commandUnlistenRef.current) {
+            unlisten();
         }
+        commandUnlistenRef.current = [];
+    }
+
+    async function stopCustomCommand() {
+        const sessionId = commandSessionIdRef.current;
+        if (sessionId) {
+            try {
+                await invoke("stop_custom_command", { sessionId });
+            } catch (err) {
+                console.error("Could not stop custom command:", err);
+            }
+            setCommandOutput((previous) => previous + "\n[Stopped by user]\n");
+            setCommandExitCode(-1);
+        }
+
+        commandSessionIdRef.current = null;
+        setCommandSessionId(null);
+        setCommandBusy(false);
+    }
+
+    async function closeCommandOutput() {
+        await stopCustomCommand();
+        await clearCommandListeners();
+        setCommandTarget(null);
+        setCommandOutput("");
+        setCommandExitCode(null);
+        setCommandInput("");
     }
 
     async function executeCustomCommand(host: ProfileHost, command: CustomCommand) {
-        const needsSudo = /^\s*sudo(?:\s|$)/.test(command.command);
-        if (needsSudo) {
-            setCommandTarget(host);
-            setCommandResultTitle(command.name);
-            setCommandResult(null);
-            setPendingSudoCommand({ host, command });
-            setSudoPasswordInput("");
-            setSudoPromptOpen(true);
-            return;
+        await clearCommandListeners();
+        commandSessionIdRef.current = null;
+
+        setCommandTarget(host);
+        setCommandResultTitle(command.name);
+        setCommandOutput(`$ ${command.command}\n`);
+        setCommandExitCode(null);
+        setCommandInput("");
+        setCommandInputIsPassword(false);
+        setCommandSessionId(null);
+        setCommandBusy(true);
+
+        try {
+            // Register listeners before starting the command so no early output is lost.
+            const outputUnlisten = await listen<CommandOutputEvent>(
+                "custom-command-output",
+                (event) => {
+                    if (event.payload.session_id !== commandSessionIdRef.current) return;
+                    setCommandOutput((previous) => previous + event.payload.output);
+                }
+            );
+
+            const finishedUnlisten = await listen<CommandFinishedEvent>(
+                "custom-command-finished",
+                (event) => {
+                    if (event.payload.session_id !== commandSessionIdRef.current) return;
+                    setCommandExitCode(event.payload.exit_code);
+                    setCommandBusy(false);
+                    commandSessionIdRef.current = null;
+                    setCommandSessionId(null);
+                }
+            );
+
+            const errorUnlisten = await listen<CommandErrorEvent>(
+                "custom-command-error",
+                (event) => {
+                    if (event.payload.session_id !== commandSessionIdRef.current) return;
+                    setCommandOutput((previous) =>
+                        previous + `\n[Error] ${event.payload.error}\n`
+                    );
+                    setCommandExitCode(-1);
+                    setCommandBusy(false);
+                    commandSessionIdRef.current = null;
+                    setCommandSessionId(null);
+                }
+            );
+
+            commandUnlistenRef.current = [
+                outputUnlisten,
+                finishedUnlisten,
+                errorUnlisten,
+            ];
+
+            const sessionId = crypto.randomUUID();
+            commandSessionIdRef.current = sessionId;
+            setCommandSessionId(sessionId);
+
+            await invoke("start_custom_command", {
+                ip: host.ip,
+                command: command.command,
+                sessionId,
+            });
+            requestAnimationFrame(() => commandInputRef.current?.focus());
+        } catch (err) {
+            setCommandOutput((previous) => previous + `\n[Error] ${String(err)}\n`);
+            setCommandExitCode(-1);
+            setCommandBusy(false);
+            commandSessionIdRef.current = null;
+            setCommandSessionId(null);
+        }
+    }
+
+    async function sendCommandInput(event: React.FormEvent<HTMLFormElement>) {
+        event.preventDefault();
+
+        const sessionId = commandSessionIdRef.current;
+        if (!sessionId) return;
+
+        const input = commandInput;
+        setCommandInput("");
+
+        try {
+            await invoke("send_custom_command_input", {
+                sessionId,
+                input: `${input}\n`,
+            });
+        } catch (err) {
+            setCommandOutput((previous) => previous + `\n[Input error] ${String(err)}\n`);
         }
 
-        await runCustomCommand(host, command, null);
+        commandInputRef.current?.focus();
     }
 
-    async function submitSudoPassword(event: React.FormEvent<HTMLFormElement>) {
-        event.preventDefault();
-        if (!pendingSudoCommand || !sudoPasswordInput) return;
+    async function sendCommandControlInput(input: string) {
+        const sessionId = commandSessionIdRef.current;
+        if (!sessionId) return;
 
-        const { host, command } = pendingSudoCommand;
-        const password = sudoPasswordInput;
-        setSudoPasswordInput("");
-        setSudoPromptOpen(false);
-        setPendingSudoCommand(null);
-        await runCustomCommand(host, command, password);
+        try {
+            await invoke("send_custom_command_input", { sessionId, input });
+        } catch (err) {
+            setCommandOutput((previous) => previous + `\n[Input error] ${String(err)}\n`);
+        }
     }
+
+    useEffect(() => {
+        if (commandOutputRef.current) {
+            commandOutputRef.current.scrollTop = commandOutputRef.current.scrollHeight;
+        }
+
+        // sudo disables terminal echo and commonly prints this prompt.
+        setCommandInputIsPassword(/\[sudo\].*password|password for .*:/i.test(commandOutput));
+    }, [commandOutput]);
+
+    useEffect(() => {
+        return () => {
+            for (const unlisten of commandUnlistenRef.current) {
+                unlisten();
+            }
+            const sessionId = commandSessionIdRef.current;
+            if (sessionId) {
+                void invoke("stop_custom_command", { sessionId }).catch(() => {});
+            }
+        };
+    }, []);
 
     // -------------------------------------------------------------------------
     // SSH setup
@@ -1051,74 +1177,109 @@ const Dashboard: React.FC = () => {
                 </div>
             )}
 
-            {/* Sudo password prompt */}
-            {sudoPromptOpen && pendingSudoCommand && (
-                <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/80 p-4">
-                    <form
-                        onSubmit={submitSudoPassword}
-                        className="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-900 p-6 shadow-2xl"
-                    >
-                        <h2 className="text-lg font-semibold text-white">Sudo authentication</h2>
-                        <p className="mt-2 text-sm text-zinc-400">
-                            Enter the sudo password for {pendingSudoCommand.host.hostname}.
-                        </p>
-                        <input
-                            autoFocus
-                            type="password"
-                            autoComplete="current-password"
-                            value={sudoPasswordInput}
-                            onChange={(event) => setSudoPasswordInput(event.target.value)}
-                            placeholder="Sudo password"
-                            className="mt-4 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-white outline-none focus:border-blue-500"
-                        />
-
-                        <div className="mt-5 flex justify-end gap-2">
-                            <button
-                                type="button"
-                                onClick={() => {
-                                    setSudoPromptOpen(false);
-                                    setSudoPasswordInput("");
-                                    setPendingSudoCommand(null);
-                                    setCommandTarget(null);
-                                }}
-                                className="rounded-lg border border-zinc-700 px-3 py-2 text-sm text-zinc-300 hover:bg-zinc-800"
-                            >Cancel</button>
-                            <button
-                                type="submit"
-                                disabled={!sudoPasswordInput}
-                                className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50"
-                            >Run command</button>
-                        </div>
-                    </form>
-                </div>
-            )}
-
-            {/* Command output */}
-            {commandTarget && !sudoPromptOpen && (
+            {/* Interactive custom command terminal */}
+            {commandTarget && (
                 <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/80 p-4">
                     <div className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900 shadow-2xl">
                         <div className="flex items-start justify-between border-b border-zinc-800 px-5 py-4">
                             <div>
                                 <h2 className="font-semibold text-white">{commandResultTitle}</h2>
-                                <p className="mt-1 text-xs text-zinc-500">{commandTarget.hostname} · {commandTarget.ip}</p>
+                                <p className="mt-1 text-xs text-zinc-500">
+                                    {commandTarget.hostname} · {commandTarget.ip}
+                                </p>
                             </div>
-                            <button type="button" onClick={() => setCommandTarget(null)} className="rounded-md px-2 py-1 text-zinc-400 hover:bg-zinc-800 hover:text-white">✕</button>
+                            <button
+                                type="button"
+                                onClick={() => void closeCommandOutput()}
+                                className="rounded-md px-2 py-1 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+                                aria-label="Close command terminal"
+                            >
+                                ✕
+                            </button>
                         </div>
-                        <div className="min-h-48 flex-1 overflow-auto bg-[#080808] p-4 font-mono text-xs leading-relaxed">
-                            {commandBusy && <div className="text-zinc-500">Executing command...</div>}
-                            {!commandBusy && commandResult && (
-                                <>
-                                    {commandResult.stdout && <pre className="whitespace-pre-wrap break-words text-zinc-200">{commandResult.stdout}</pre>}
-                                    {commandResult.stderr && <pre className="mt-3 whitespace-pre-wrap break-words text-red-400">{commandResult.stderr}</pre>}
-                                    {!commandResult.stdout && !commandResult.stderr && <div className="text-zinc-500">Command produced no output.</div>}
-                                </>
-                            )}
+
+                        <div
+                            ref={commandOutputRef}
+                            className="min-h-48 flex-1 overflow-auto bg-[#080808] p-4 font-mono text-xs leading-relaxed"
+                        >
+                            <pre className="whitespace-pre-wrap break-words text-zinc-200">
+                                {commandOutput || (commandBusy ? "Starting command..." : "")}
+                            </pre>
                         </div>
+
+                        <form
+                            onSubmit={sendCommandInput}
+                            className="flex items-center gap-2 border-t border-zinc-800 bg-zinc-950 px-4 py-3"
+                        >
+                            <span className="font-mono text-sm text-emerald-500">$</span>
+                            <input
+                                ref={commandInputRef}
+                                type={commandInputIsPassword ? "password" : "text"}
+                                value={commandInput}
+                                onChange={(event) => setCommandInput(event.target.value)}
+                                onKeyDown={(event) => {
+                                    if (event.ctrlKey && event.key.toLowerCase() === "c") {
+                                        event.preventDefault();
+                                        void sendCommandControlInput("\u0003");
+                                    } else if (event.ctrlKey && event.key.toLowerCase() === "d") {
+                                        event.preventDefault();
+                                        void sendCommandControlInput("\u0004");
+                                    }
+                                }}
+                                disabled={!commandBusy || !commandSessionId}
+                                placeholder={
+                                    !commandBusy
+                                        ? "Command has finished"
+                                        : commandInputIsPassword
+                                            ? "Enter sudo password and press Enter..."
+                                            : "Enter input and press Enter..."
+                                }
+                                autoComplete="off"
+                                className="min-w-0 flex-1 bg-transparent font-mono text-sm text-white outline-none placeholder:text-zinc-600 disabled:opacity-50"
+                            />
+                            <button
+                                type="submit"
+                                disabled={!commandBusy || !commandSessionId}
+                                className="rounded-md bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-40"
+                            >
+                                Send
+                            </button>
+                        </form>
+
                         <div className="flex items-center justify-between border-t border-zinc-800 px-5 py-3">
-                            <span className={`text-xs ${commandResult && commandResult.exitCode === 0 ? "text-emerald-400" : commandResult ? "text-red-400" : "text-zinc-500"}`}>
-                                {commandBusy ? "Running" : commandResult ? `Exit code: ${commandResult.exitCode}` : ""}
+                            <span className={`text-xs ${
+                                commandBusy
+                                    ? "text-amber-400"
+                                    : commandExitCode === 0
+                                        ? "text-emerald-400"
+                                        : commandExitCode !== null
+                                            ? "text-red-400"
+                                            : "text-zinc-500"
+                            }`}>
+                                {commandBusy
+                                    ? "Running · Ctrl+C to interrupt"
+                                    : commandExitCode !== null
+                                        ? `Exit code: ${commandExitCode}`
+                                        : "Connecting"}
                             </span>
-                            <button type="button" onClick={() => setCommandTarget(null)} className="rounded-lg border border-zinc-700 px-4 py-2 text-sm text-zinc-300 hover:bg-zinc-800">Close</button>
+                            <div className="flex gap-2">
+                                {commandBusy && (
+                                    <button
+                                        type="button"
+                                        onClick={() => void stopCustomCommand()}
+                                        className="rounded-lg border border-red-900 px-4 py-2 text-sm text-red-400 hover:bg-red-950/50"
+                                    >
+                                        Stop
+                                    </button>
+                                )}
+                                <button
+                                    type="button"
+                                    onClick={() => void closeCommandOutput()}
+                                    className="rounded-lg border border-zinc-700 px-4 py-2 text-sm text-zinc-300 hover:bg-zinc-800"
+                                >
+                                    Close
+                                </button>
+                            </div>
                         </div>
                     </div>
                 </div>

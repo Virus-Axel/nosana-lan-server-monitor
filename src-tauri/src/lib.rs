@@ -1,21 +1,22 @@
 use std::{
+    collections::HashMap,
     fs,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
     path::PathBuf,
     process::Command,
     sync::{mpsc, Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
 use if_addrs::{get_if_addrs, IfAddr};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use ssh2::Session;
+use ssh2::{Channel, Session};
 use ssh_key::{rand_core::OsRng, Algorithm, LineEnding, PrivateKey};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager, State};
 use zeroize::Zeroizing;
 
 // -----------------------------------------------------------------------------
@@ -84,14 +85,6 @@ struct Profile {
     hosts: Vec<ProfileHost>,
     #[serde(default)]
     custom_commands: Vec<CustomCommand>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CommandResult {
-    stdout: String,
-    stderr: String,
-    exit_code: i32,
 }
 
 // -----------------------------------------------------------------------------
@@ -1041,119 +1034,288 @@ async fn run_ls(app: AppHandle, ip: String) -> Result<VcsaScreen, String> {
 }
 
 // -----------------------------------------------------------------------------
-// Execute a saved custom command over the verified SSH connection
+// Interactive custom commands over a PTY-backed SSH channel
 // -----------------------------------------------------------------------------
 
-fn run_custom_command_blocking(
-    app: &AppHandle,
-    ip: &str,
-    command: &str,
-    sudo_password: Option<String>,
-) -> Result<CommandResult, String> {
-    if command.trim().is_empty() {
-        return Err("Command cannot be empty".into());
-    }
+#[derive(Default)]
+struct CustomCommandSessions(Mutex<HashMap<String, mpsc::Sender<CommandInput>>>);
 
-    // Support commands that explicitly begin with `sudo`. The password is
-    // supplied through SSH channel stdin and is never written to the profile.
-    let trimmed_command = command.trim_start();
-    let (remote_command, needs_sudo) = if let Some(rest) = trimmed_command.strip_prefix("sudo ") {
-        (format!("sudo -S -p '' -- {rest}"), true)
-    } else {
-        (command.to_string(), false)
-    };
-
-    let sudo_password = Zeroizing::new(sudo_password.unwrap_or_default());
-    if needs_sudo && sudo_password.is_empty() {
-        return Err("This command uses sudo, but no sudo password was provided.".into());
-    }
-
-    let path = profile_path(app)?;
-    if !path.exists() {
-        return Err("No saved profile was found".into());
-    }
-
-    let profile = read_profile(&path)?;
-    let host = profile
-        .hosts
-        .iter()
-        .find(|host| host.ip == ip)
-        .ok_or_else(|| format!("Server {ip} was not found in the profile"))?;
-
-    if !host.selected {
-        return Err(format!("Server {ip} is not selected"));
-    }
-
-    let username = host
-        .username
-        .as_deref()
-        .filter(|username| !username.trim().is_empty())
-        .ok_or_else(|| format!("No SSH username configured for {ip}"))?;
-    let expected_fingerprint = host
-        .host_key_fingerprint
-        .as_deref()
-        .ok_or_else(|| format!("No SSH host fingerprint saved for {ip}"))?;
-
-    let (session, actual_fingerprint) = connect_ssh(ip)?;
-    if actual_fingerprint != expected_fingerprint {
-        return Err(format!(
-            "SSH host key mismatch for {ip}. The server identity has changed."
-        ));
-    }
-    authenticate_with_key(&session, username, app)?;
-
-    let mut channel = session
-        .channel_session()
-        .map_err(|e| format!("Could not open SSH channel: {e}"))?;
-    channel
-        .exec(&remote_command)
-        .map_err(|e| format!("Could not execute command on {ip}: {e}"))?;
-
-    if needs_sudo {
-        channel
-            .write_all(sudo_password.as_bytes())
-            .and_then(|_| channel.write_all(b"\n"))
-            .and_then(|_| channel.flush())
-            .map_err(|e| format!("Could not send sudo password to {ip}: {e}"))?;
-    }
-
-    let mut stdout = String::new();
-    channel
-        .read_to_string(&mut stdout)
-        .map_err(|e| format!("Could not read command output: {e}"))?;
-
-    let mut stderr = String::new();
-    channel
-        .stderr()
-        .read_to_string(&mut stderr)
-        .map_err(|e| format!("Could not read command error output: {e}"))?;
-
-    channel
-        .wait_close()
-        .map_err(|e| format!("Could not close SSH command channel: {e}"))?;
-    let exit_code = channel
-        .exit_status()
-        .map_err(|e| format!("Could not read command exit status: {e}"))?;
-
-    Ok(CommandResult {
-        stdout,
-        stderr,
-        exit_code,
-    })
+enum CommandInput {
+    Data(String),
+    Stop,
 }
 
-#[tauri::command]
-async fn run_custom_command(
+#[derive(Clone, Serialize)]
+struct CustomCommandOutputEvent {
+    session_id: String,
+    output: String,
+}
+
+#[derive(Clone, Serialize)]
+struct CustomCommandFinishedEvent {
+    session_id: String,
+    exit_code: i32,
+}
+
+#[derive(Clone, Serialize)]
+struct CustomCommandErrorEvent {
+    session_id: String,
+    error: String,
+}
+
+fn emit_custom_command_error(app: &AppHandle, session_id: &str, error: impl Into<String>) {
+    let _ = app.emit(
+        "custom-command-error",
+        CustomCommandErrorEvent {
+            session_id: session_id.to_string(),
+            error: error.into(),
+        },
+    );
+}
+
+/// Write all input to a non-blocking SSH channel, retrying when libssh2's
+/// socket would block. The PTY gives sudo and other programs a real terminal.
+fn write_channel_input(channel: &mut Channel, input: &[u8]) -> Result<(), String> {
+    let mut offset = 0;
+
+    while offset < input.len() {
+        match channel.write(&input[offset..]) {
+            Ok(0) => return Err("SSH channel closed while sending input".into()),
+            Ok(written) => offset += written,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(format!("Could not send input to SSH command: {error}")),
+        }
+    }
+
+    loop {
+        match channel.flush() {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(format!("Could not flush SSH command input: {error}")),
+        }
+    }
+}
+
+fn run_custom_command_session(
     app: AppHandle,
     ip: String,
     command: String,
-    sudo_password: Option<String>,
-) -> Result<CommandResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        run_custom_command_blocking(&app, &ip, &command, sudo_password)
-    })
-    .await
-    .map_err(|e| format!("Custom command task failed: {e}"))?
+    session_id: String,
+    input_rx: mpsc::Receiver<CommandInput>,
+) {
+    let result = (|| -> Result<i32, String> {
+        if command.trim().is_empty() {
+            return Err("Command cannot be empty".into());
+        }
+
+        let path = profile_path(&app)?;
+        if !path.exists() {
+            return Err("No saved profile was found".into());
+        }
+
+        let profile = read_profile(&path)?;
+        let host = profile
+            .hosts
+            .iter()
+            .find(|host| host.ip == ip)
+            .ok_or_else(|| format!("Server {ip} was not found in the profile"))?;
+
+        if !host.selected {
+            return Err(format!("Server {ip} is not selected"));
+        }
+
+        let username = host
+            .username
+            .as_deref()
+            .filter(|username| !username.trim().is_empty())
+            .ok_or_else(|| format!("No SSH username configured for {ip}"))?;
+        let expected_fingerprint = host
+            .host_key_fingerprint
+            .as_deref()
+            .ok_or_else(|| format!("No SSH host fingerprint saved for {ip}"))?;
+
+        let (session, actual_fingerprint) = connect_ssh(&ip)?;
+        if actual_fingerprint != expected_fingerprint {
+            return Err(format!(
+                "SSH host key mismatch for {ip}. The server identity has changed."
+            ));
+        }
+
+        authenticate_with_key(&session, username, &app)?;
+
+        let mut channel = session
+            .channel_session()
+            .map_err(|e| format!("Could not open SSH channel: {e}"))?;
+
+        channel
+            .request_pty("xterm", None, Some((120, 40, 0, 0)))
+            .map_err(|e| format!("Could not request an interactive SSH terminal: {e}"))?;
+
+        channel
+            .exec(&command)
+            .map_err(|e| format!("Could not execute command on {ip}: {e}"))?;
+
+        // Non-blocking mode lets us poll both remote output and user input.
+        session.set_blocking(false);
+
+        let mut buffer = [0u8; 4096];
+        let mut stop_requested_at: Option<Instant> = None;
+
+        loop {
+            loop {
+                match input_rx.try_recv() {
+                    Ok(CommandInput::Data(input)) => {
+                        write_channel_input(&mut channel, input.as_bytes())?;
+                    }
+                    Ok(CommandInput::Stop) => {
+                        if stop_requested_at.is_none() {
+                            // With a PTY, Ctrl+C is delivered as SIGINT by the
+                            // terminal line discipline when enabled.
+                            let _ = write_channel_input(&mut channel, b"\x03");
+                            stop_requested_at = Some(Instant::now());
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        stop_requested_at.get_or_insert_with(Instant::now);
+                        break;
+                    }
+                }
+            }
+
+            match channel.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    let output = String::from_utf8_lossy(&buffer[..count]).into_owned();
+                    let _ = app.emit(
+                        "custom-command-output",
+                        CustomCommandOutputEvent {
+                            session_id: session_id.clone(),
+                            output,
+                        },
+                    );
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    if stop_requested_at
+                        .map(|started| started.elapsed() >= Duration::from_secs(2))
+                        .unwrap_or(false)
+                    {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(error) => {
+                    return Err(format!("Could not read command output from {ip}: {error}"));
+                }
+            }
+        }
+
+        let exit_code = channel.exit_status().unwrap_or(-1);
+        let _ = channel.close();
+        Ok(exit_code)
+    })();
+
+    match result {
+        Ok(exit_code) => {
+            let _ = app.emit(
+                "custom-command-finished",
+                CustomCommandFinishedEvent {
+                    session_id: session_id.clone(),
+                    exit_code,
+                },
+            );
+        }
+        Err(error) => emit_custom_command_error(&app, &session_id, error),
+    }
+
+    if let Some(sessions) = app.try_state::<CustomCommandSessions>() {
+        if let Ok(mut sessions) = sessions.0.lock() {
+            sessions.remove(&session_id);
+        }
+    }
+}
+
+#[tauri::command]
+fn start_custom_command(
+    app: AppHandle,
+    sessions: State<'_, CustomCommandSessions>,
+    ip: String,
+    command: String,
+    session_id: String,
+) -> Result<(), String> {
+    if command.trim().is_empty() {
+        return Err("Command cannot be empty".into());
+    }
+    if session_id.trim().is_empty() {
+        return Err("Command session ID cannot be empty".into());
+    }
+
+    let (input_tx, input_rx) = mpsc::channel();
+    {
+        let mut active = sessions
+            .0
+            .lock()
+            .map_err(|_| "Custom command session registry is unavailable".to_string())?;
+        if active.contains_key(&session_id) {
+            return Err("A command with this session ID is already running".into());
+        }
+        active.insert(session_id.clone(), input_tx);
+    }
+
+    let worker_app = app.clone();
+    let worker_session_id = session_id.clone();
+    thread::spawn(move || {
+        run_custom_command_session(
+            worker_app,
+            ip,
+            command,
+            worker_session_id,
+            input_rx,
+        );
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+fn send_custom_command_input(
+    sessions: State<'_, CustomCommandSessions>,
+    session_id: String,
+    input: String,
+) -> Result<(), String> {
+    let sender = sessions
+        .0
+        .lock()
+        .map_err(|_| "Custom command session registry is unavailable".to_string())?
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "Custom command session was not found".to_string())?;
+
+    sender
+        .send(CommandInput::Data(input))
+        .map_err(|_| "Custom command session is no longer accepting input".into())
+}
+
+#[tauri::command]
+fn stop_custom_command(
+    sessions: State<'_, CustomCommandSessions>,
+    session_id: String,
+) -> Result<(), String> {
+    let sender = sessions
+        .0
+        .lock()
+        .map_err(|_| "Custom command session registry is unavailable".to_string())?
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| "Custom command session was not found".to_string())?;
+
+    sender
+        .send(CommandInput::Stop)
+        .map_err(|_| "Custom command session is no longer running".into())
 }
 
 // -----------------------------------------------------------------------------
@@ -1267,6 +1429,7 @@ fn load_profile(app: AppHandle) -> Result<Option<Profile>, String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(CustomCommandSessions::default())
         .plugin(
             tauri_plugin_log::Builder::new()
                 .level(tauri_plugin_log::log::LevelFilter::Info)
@@ -1282,7 +1445,9 @@ pub fn run() {
             authenticate_ssh,
             run_ls,
             save_custom_commands,
-            run_custom_command
+            start_custom_command,
+            send_custom_command_input,
+            stop_custom_command
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
