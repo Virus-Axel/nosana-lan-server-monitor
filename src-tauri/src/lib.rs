@@ -6,7 +6,7 @@ use std::{
     process::Command,
     sync::{mpsc, Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
@@ -1054,19 +1054,7 @@ fn run_custom_command_blocking(
         return Err("Command cannot be empty".into());
     }
 
-    // Support commands that explicitly begin with `sudo`. The password is
-    // supplied through SSH channel stdin and is never written to the profile.
-    let trimmed_command = command.trim_start();
-    let (remote_command, needs_sudo) = if let Some(rest) = trimmed_command.strip_prefix("sudo ") {
-        (format!("sudo -S -p '' -- {rest}"), true)
-    } else {
-        (command.to_string(), false)
-    };
-
     let sudo_password = Zeroizing::new(sudo_password.unwrap_or_default());
-    if needs_sudo && sudo_password.is_empty() {
-        return Err("This command uses sudo, but no sudo password was provided.".into());
-    }
 
     let path = profile_path(app)?;
     if !path.exists() {
@@ -1102,44 +1090,146 @@ fn run_custom_command_blocking(
     }
     authenticate_with_key(&session, username, app)?;
 
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| format!("Could not create command marker: {e}"))?
+        .as_nanos();
+    let ready_marker = format!("__NOSANA_READY_{nonce}__");
+    let sudo_marker = format!("__NOSANA_SUDO_{nonce}__");
+    let exit_marker = format!("__NOSANA_EXIT_{nonce}__");
+
     let mut channel = session
         .channel_session()
         .map_err(|e| format!("Could not open SSH channel: {e}"))?;
-    channel
-        .exec(&remote_command)
-        .map_err(|e| format!("Could not execute command on {ip}: {e}"))?;
 
-    if needs_sudo {
-        channel
-            .write_all(sudo_password.as_bytes())
-            .and_then(|_| channel.write_all(b"\n"))
-            .and_then(|_| channel.flush())
-            .map_err(|e| format!("Could not send sudo password to {ip}: {e}"))?;
+    channel
+        .request_pty("xterm", None, None)
+        .map_err(|e| format!("Could not open interactive terminal on {ip}: {e}"))?;
+    channel
+        .shell()
+        .map_err(|e| format!("Could not start interactive shell on {ip}: {e}"))?;
+
+    let setup = format!(
+        "stty -echo 2>/dev/null; PS1=; printf '\\n%s%s\\n' '__NOSANA_' 'READY_{nonce}__'\n"
+    );
+    channel
+        .write_all(setup.as_bytes())
+        .and_then(|_| channel.flush())
+        .map_err(|e| format!("Could not initialize interactive shell on {ip}: {e}"))?;
+
+    let mut output = Vec::new();
+    read_until_marker(&mut channel, &mut output, ready_marker.as_bytes())?;
+    output.clear();
+
+    let remote_command = format!(
+        "export SUDO_PROMPT='{sudo_marker}'; eval {}\n__nosana_exit=$?; printf '\\n{exit_marker}:%s\\n' \"$__nosana_exit\"\n",
+        shell_quote(command)
+    );
+    channel
+        .write_all(remote_command.as_bytes())
+        .and_then(|_| channel.flush())
+        .map_err(|e| format!("Could not send command to {ip}: {e}"))?;
+
+    let sudo_prompt = sudo_marker.as_bytes();
+    let exit_prefix = format!("{exit_marker}:");
+    let mut scan_from = 0;
+    let exit_code = loop {
+        let mut chunk = [0_u8; 4096];
+        let bytes_read = channel
+            .read(&mut chunk)
+            .map_err(|e| format!("Could not read command output: {e}"))?;
+        if bytes_read == 0 {
+            return Err("SSH session closed before the command completed.".into());
+        }
+        output.extend_from_slice(&chunk[..bytes_read]);
+
+        while let Some(prompt_offset) = find_bytes(&output[scan_from..], sudo_prompt) {
+            let prompt_end = scan_from + prompt_offset + sudo_prompt.len();
+            if sudo_password.is_empty() {
+                return Err(
+                    "The command requested sudo authentication, but no sudo password was provided."
+                        .into(),
+                );
+            }
+            channel
+                .write_all(sudo_password.as_bytes())
+                .and_then(|_| channel.write_all(b"\n"))
+                .and_then(|_| channel.flush())
+                .map_err(|e| format!("Could not send sudo password to {ip}: {e}"))?;
+            scan_from = prompt_end;
+        }
+
+        if let Some(exit_offset) = find_bytes(&output, exit_prefix.as_bytes()) {
+            let status_start = exit_offset + exit_prefix.len();
+            let status_end = output[status_start..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map(|offset| status_start + offset)
+                .unwrap_or(output.len());
+            let status = std::str::from_utf8(&output[status_start..status_end])
+                .map_err(|e| format!("Invalid command exit status: {e}"))?
+                .trim_end_matches('\r')
+                .parse::<i32>()
+                .map_err(|e| format!("Invalid command exit status: {e}"))?;
+            output.drain(exit_offset..status_end.saturating_add(1));
+            break status;
+        }
+
+        scan_from = scan_from.max(
+            output
+                .len()
+                .saturating_sub(sudo_prompt.len().saturating_sub(1)),
+        );
+    };
+
+    while let Some(prompt_offset) = find_bytes(&output, sudo_prompt) {
+        output.drain(prompt_offset..prompt_offset + sudo_prompt.len());
     }
 
-    let mut stdout = String::new();
     channel
-        .read_to_string(&mut stdout)
-        .map_err(|e| format!("Could not read command output: {e}"))?;
-
-    let mut stderr = String::new();
+        .write_all(b"exit\n")
+        .and_then(|_| channel.flush())
+        .map_err(|e| format!("Could not close interactive shell on {ip}: {e}"))?;
     channel
-        .stderr()
-        .read_to_string(&mut stderr)
-        .map_err(|e| format!("Could not read command error output: {e}"))?;
-
+        .send_eof()
+        .map_err(|e| format!("Could not finish interactive shell on {ip}: {e}"))?;
     channel
         .wait_close()
-        .map_err(|e| format!("Could not close SSH command channel: {e}"))?;
-    let exit_code = channel
-        .exit_status()
-        .map_err(|e| format!("Could not read command exit status: {e}"))?;
+        .map_err(|e| format!("Could not close interactive SSH session: {e}"))?;
 
+    drop(channel);
+    drop(session);
     Ok(CommandResult {
-        stdout,
-        stderr,
+        stdout: String::from_utf8_lossy(&output).into_owned(),
+        stderr: String::new(),
         exit_code,
     })
+}
+
+fn read_until_marker(
+    channel: &mut ssh2::Channel,
+    output: &mut Vec<u8>,
+    marker: &[u8],
+) -> Result<(), String> {
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let bytes_read = channel
+            .read(&mut chunk)
+            .map_err(|e| format!("Could not initialize interactive shell: {e}"))?;
+        if bytes_read == 0 {
+            return Err("SSH session closed before the interactive shell was ready.".into());
+        }
+        output.extend_from_slice(&chunk[..bytes_read]);
+        if find_bytes(output, marker).is_some() {
+            return Ok(());
+        }
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 #[tauri::command]
